@@ -123,9 +123,73 @@ public structure EprProblem where
   deriving Inhabited
 
 /--
+A description of a segment of the elements of a sort.
+This can be "compiled" to a full `Segment` (see there for further details).
+-/
+public structure SegmentDescr where
+  /--
+  The list of sort elements in this segment.
+  -/
+  list : Expr
+  /--
+  The length of `list`.
+  -/
+  length : Nat
+  /--
+  A proof that `List.length list = toExpr length`
+  -/
+  lengthProof : Expr
+  /-- TODO -/
+  heads : Array Expr
+  /-- TODO -/
+  mkMem : Expr → Expr
+  /-- TODO -/
+  mkIdx? : Expr → Option (Nat × Expr) := fun _ => none
+  deriving Inhabited
+
+/--
+We split the elements of a sort up into multiple `Segment`s depending on the way they are generated.
+For example, a problem might have two sorts `α` and `β` with elements a₁, a₂ and b₁, b₂ respectively.
+Additionally there might exists a function `f : α → β`. The sort `β` would then be represented by
+two segments:
+1. A segment carrying the constant `b₁`, `b₂`.
+2. A segment that carries the memebers `f a₁` and `f a₂` by mapping `f` over the fully assembled
+   sort membership list of `α`.
+
+This approach allows us to accomodate different kinds of elements within a sort as well as deriving
+elements of one sort from another sort easily.
+-/
+public structure Segment extends SegmentDescr where
+  /--
+  A proof that `∀ x, x ∈ segment.list → x ∈ bvSortInfo.elemList`.
+  -/
+  liftMemProof : Expr
+  /-- TODO -/
+  liftIdxProof : Nat → Expr → Expr → Nat × Expr
+  deriving Inhabited
+
+/--
+Get a proof that `x ∈ bvSortInfo.elemList` given `mem : x ∈ segment.list`.
+-/
+public def Segment.liftMem (segment : Segment) (x mem : Expr) : Expr :=
+  segment.liftMemProof.beta #[x, mem]
+
+/--
 Information about a BitVec encoded sort in a many-sorted EPR problem.
 -/
-public structure BvSortInfo extends SortInfo where
+public structure BvSortInfo where
+  /--
+  The Lean level type of the elements in this sort.
+  -/
+  type : Expr
+  /--
+  The Level `u` of `type : Type u`.
+  -/
+  level : Level
+  /--
+  The default element of the sort.
+  -/
+  default : Expr
   /--
   The chosen width for this sort.
   -/
@@ -139,7 +203,11 @@ public structure BvSortInfo extends SortInfo where
   -/
   toSort : Expr
   /--
-  A reified list of all elements.
+  The overall size of the sort.
+  -/
+  size : Nat
+  /--
+  All elements of the sort as a concatenation of the lists of `segments`.
   -/
   elemList : Expr
   /--
@@ -152,13 +220,15 @@ public structure BvSortInfo extends SortInfo where
   -/
   inImage : Expr
   /--
-  A proof that `elemList.length = card`.
+  A proof that `elemList.length = size`.
   -/
   elemListLength : Expr
   /--
-  A map from elements to membership proofs in elemList.
+  The different segments that the universe of the sort consists of.
   -/
-  elemListMemProofs : Std.HashMap Expr Expr
+  segments : Array Segment
+  /-- TODO -/
+  segmentIdx : Std.HashMap Expr Nat
   deriving Inhabited
 
 /--
@@ -180,12 +250,12 @@ Apply the sorts left inverse of its BitVec injection to the `BitVec` expression 
 public def BvSortInfo.appToSort (info : BvSortInfo) (bv : Expr) : Expr := mkApp info.toSort bv
 
 /--
-The bound `bv.ult card = true` of a `BitVec` expression `bv` that ranges over the encodings of the
+The bound `bv.ult size = true` of a `BitVec` expression `bv` that ranges over the encodings of the
 elements of the sort.
 -/
 public def BvSortInfo.mkGuard (info : BvSortInfo) (bv : Expr) : Expr :=
-  let card := toExpr (BitVec.ofNat info.width info.card)
-  let ult := mkApp3 (mkConst ``BitVec.ult) (toExpr info.width) bv card
+  let size := toExpr (BitVec.ofNat info.width info.size)
+  let ult := mkApp3 (mkConst ``BitVec.ult) (toExpr info.width) bv size
   mkApp3 (mkConst ``Eq [1]) (mkConst ``Bool) ult (toExpr true)
 
 /--
@@ -194,14 +264,34 @@ Apply `inImage` to `bv`
 @[inline]
 public def BvSortInfo.mkInImage (info : BvSortInfo) (bv : Expr) : Expr := mkApp info.inImage bv
 
+public def mkListMem (level : Level) (type list e : Expr) : Expr :=
+  let listType := mkApp (mkConst ``List [level]) type
+  mkApp5 (mkConst ``Membership.mem [level, level]) type listType (mkApp (mkConst ``List.instMembership [level]) type) list e
+
 /--
 A proof of `info.mkGuard bv` from a proof of `info.mkInImage bv`.
 -/
 public def BvSortInfo.mkGuardProof (info : BvSortInfo) (bv imageProof : Expr) : Expr :=
   mkApp8
     (mkConst ``Std.Tactic.BVDecide.EPR.BitVec.ult_of_inImage [info.level])
-    info.type (toExpr info.width) info.elemList info.elemListLt info.cardExpr info.elemListLength
+    info.type (toExpr info.width) info.elemList info.elemListLt (toExpr info.size) info.elemListLength
     bv imageProof
+
+/-- TODO -/
+public def BvSortInfo.segmentOf? (info : BvSortInfo) (e : Expr) : Option Segment := do
+  info.segments[← info.segmentIdx[e.getAppFn]?]?
+
+/-- TODO -/
+public def BvSortInfo.mkMemProof (info : BvSortInfo) (e : Expr) : Expr :=
+  match info.segmentOf? e with
+  | some segment => segment.liftMem e (segment.mkMem e)
+  | none => panic! s!"{e} is not in a segment of the EPR sort {info.type}"
+
+/-- TODO -/
+public def BvSortInfo.mkIdxProof? (info : BvSortInfo) (e : Expr) : Option (Nat × Expr) := do
+  let segment ← info.segmentOf? e
+  let (idx, proof) ← segment.mkIdx? e
+  return segment.liftIdxProof idx e proof
 
 /--
 A proof of `info.mkInImage (info.appToBv e)` from a proof of `e ∈ elemList`.

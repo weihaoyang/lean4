@@ -72,7 +72,7 @@ def encode? (ctx : TranslateCtx) (e : Expr) : Option EncodedTerm := do
     return encoding
   let sort ← ctx.sortMap[e]?
   let sortInfo := ctx.sortInfo[sort]!
-  let memProof ← sortInfo.elemListMemProofs[e]?
+  let memProof := sortInfo.mkMemProof e
   return {
     sort
     bv := sortInfo.appToBv e
@@ -181,8 +181,7 @@ where
 
 def introduce (sort : SortId) (element : Expr) : TranslateExprM Unit := do
   let sortInfo ← getSortInfo sort
-  let some memProof := sortInfo.elemListMemProofs[element]?
-    | throwError m!"Failed to find a membership proof for {element}, this is a bug."
+  let memProof := sortInfo.mkMemProof element
   let elem := {
     bv := ← Sym.share <| sortInfo.appToBv element
     imageProof := sortInfo.mkImageProof element memProof
@@ -264,86 +263,190 @@ def translatePreds (preds : Std.HashMap Expr PredInfo) (sortInfos : Std.HashMap 
     newInfos := newInfos.insert pred { predInfo with bvPred, eqThm }
   return newInfos
 
-def translateSorts (sorts : Std.HashMap SortId SortInfo)
-    (symBreak : Elab.Tactic.BVDecide.EprSymBreak) :
-    Sym.SymM (Std.HashMap SortId BvSortInfo × Array Normalize.Hyp) := do
+def SegmentDescr.ofConstants (info : SortInfo) : Sym.SymM SegmentDescr := do
+  let list ← Sym.share <| ← mkListLit info.type info.elements.toList
+  let lengthProof ← mkDecideProof (← mkEq (← mkAppM ``List.length #[list]) info.cardExpr)
+  let mut positions : Std.HashMap Expr (Nat × Expr) := Std.HashMap.emptyWithCapacity info.card
+  for h : idx in 0...info.elements.size do
+    let element := info.elements[idx]
+    let value ← mkAppM ``Option.some #[element]
+    positions := positions.insert element (idx, ← mkAppM ``eagerReduce #[← mkEqRefl value])
+  let mkIdx? (e : Expr) : Option (Nat × Expr) := positions[e]?
+  let mkMem (e : Expr) : Expr :=
+    match positions[e]? with
+    | some (idx, proof) =>
+      mkApp5 (mkConst ``List.mem_of_getElem? [info.level]) info.type list (toExpr idx) e proof
+    | none => panic! s!"{e} is not a constant of the EPR sort {info.type}"
+  return {
+    list,
+    length := info.card,
+    lengthProof,
+    heads := info.elements.map (·.getAppFn),
+    mkMem,
+    mkIdx?
+  }
+
+/--
+This function compiles an array of segment descriptors into a full BitVec sort information.
+
+This amounts to concatenating all of their lists into a big element list and lifting the necessary
+segment specific proofs to the full list.
+-/
+def mkUniverse (info : SortInfo) (descrs : Array SegmentDescr) : Sym.SymM BvSortInfo := do
+  let some first := descrs[0]?
+    | throwError m!"The EPR sort {info.type} has no segments, this is a bug."
+  let thm (name : Name) (args : Array Expr) : Expr :=
+    mkAppN (mkConst name [info.level]) (#[info.type] ++ args)
+  -- the full list of elements as a concatenation of segment lists
+  let mut elemList := first.list
+  -- the length of the full element list
+  let mut size := first.length
+  -- a proof that `size` is the length of `elemList`.
+  let mut elemListLength := first.lengthProof
+  /-
+  Per segment a proof of `x ∈ elemList` from `h : x ∈ segment.list`.
+  We initially construct these as open terms where
+  - `.bvar 0 = h`
+  - `.bvar 1 = x`
+  As this makes several operations much easier to express. Further down they will be closed by
+  adding a lambda.
+  -/
+  let mut memLifts := #[.bvar 0]
+  -- Per segment the index `idx` and the proof of `elemList[idx]? = some x` from `i`, `x` and a proof
+  -- of `segment.list[i]? = some x`.
+  let mut idxLifts : Array (Nat → Expr → Expr → Nat × Expr) := #[fun i _ proof => (i, proof)]
+  for h : j in 1...descrs.size do
+    let descr := descrs[j]
+    let nextElemList ← Sym.share <| thm ``List.append #[elemList, descr.list]
+
+    -- We append the new segment on the right so all proofs have to be "shifted" by one to the left
+    memLifts := memLifts.map fun lift => thm ``Std.Tactic.BVDecide.EPR.BitVec.mem_append_left' #[elemList, descr.list, .bvar 1, lift]
+    memLifts := memLifts.push <| thm ``Std.Tactic.BVDecide.EPR.BitVec.mem_append_right' #[elemList, descr.list, .bvar 1, .bvar 0]
+    idxLifts := idxLifts.map fun liftIdx i x proof =>
+      let (idx, proof) := liftIdx i x proof
+      (idx, thm ``Std.Tactic.BVDecide.EPR.BitVec.getElem?_append_left' #[elemList, descr.list, toExpr idx, x, proof])
+    idxLifts := idxLifts.push fun i x proof =>
+      let idx := size + i
+      (idx, thm ``Std.Tactic.BVDecide.EPR.BitVec.getElem?_append_right' #[elemList, descr.list, toExpr size, toExpr i, toExpr idx, x, elemListLength, natRefl idx, proof])
+    let nextLength := size + descr.length
+    elemListLength := thm ``Std.Tactic.BVDecide.EPR.BitVec.length_append_eq #[elemList, descr.list, toExpr size, toExpr descr.length, toExpr nextLength, elemListLength, descr.lengthProof, natRefl nextLength]
+    elemList := nextElemList
+    size := nextLength
+
+  let width := size.log2 + 1
+  let elemListLt := thm ``Std.Tactic.BVDecide.EPR.BitVec.length_lt_of_length_eq
+    #[
+      elemList,
+      toExpr size,
+      toExpr width,
+      elemListLength,
+      ← mkDecideProof (← mkLt (toExpr size) (toExpr (2 ^ width)))
+    ]
+  let toBv ← Sym.share <| mkApp3 (mkConst ``Std.Tactic.BVDecide.EPR.BitVec.toBvAux [info.level]) info.type (toExpr width) elemList
+  let toSort ← Sym.share <| mkApp4 (mkConst ``Std.Tactic.BVDecide.EPR.BitVec.toSortAux [info.level]) info.type (toExpr width) elemList info.default
+  let inImage ← Sym.share <| mkApp3 (mkConst ``Std.Tactic.BVDecide.EPR.BitVec.InImage [info.level]) info.type (toExpr width) elemList
+
+  let mut segments : Array Segment := Array.emptyWithCapacity descrs.size
+  let mut segmentIdx := {}
+  for descr in descrs, liftMemProof in memLifts, liftIdxProof in idxLifts do
+    let htype := mkListMem info.level info.type descr.list (.bvar 0)
+    let liftMemProof := mkLambda `x .default info.type <| mkLambda `h .default htype liftMemProof
+    for head in descr.heads do
+      segmentIdx := segmentIdx.insert head segments.size
+    segments := segments.push { descr with liftMemProof, liftIdxProof }
+  return {
+    type := info.type,
+    level := info.level,
+    default := info.default,
+    width,
+    toBv,
+    toSort,
+    size,
+    elemList,
+    elemListLt,
+    inImage,
+    elemListLength,
+    segments,
+    segmentIdx
+  }
+where
+  natRefl (n : Nat) : Expr :=
+    mkApp2 (mkConst ``Eq.refl [1]) (mkConst ``Nat) (toExpr n)
+
+def translateSorts (sorts : Std.HashMap SortId SortInfo) :
+    Sym.SymM (Std.HashMap SortId BvSortInfo) := do
   let mut bvSortInfo := Std.HashMap.emptyWithCapacity sorts.size
-  let mut facts := #[]
   for (sortId, sortInfo) in sorts do
-    let width := sortInfo.card.log2 + 1
-    let elemList ← Sym.share <| ← mkListLit sortInfo.type sortInfo.elements.toList
-    let elemListLength ← mkAppM ``List.length #[elemList]
-    let elemListLt ← mkDecideProof (← mkLt elemListLength (toExpr (2^width)))
-    let elemListLength ← mkDecideProof (← mkEq elemListLength sortInfo.cardExpr)
-    let toBv ← Sym.share <| mkApp3 (mkConst ``Std.Tactic.BVDecide.EPR.BitVec.toBvAux [sortInfo.level]) sortInfo.type (toExpr width) elemList
-    let toSort ← Sym.share <| mkApp4 (mkConst ``Std.Tactic.BVDecide.EPR.BitVec.toSortAux [sortInfo.level]) sortInfo.type (toExpr width) elemList sortInfo.default
-    let inImage ← Sym.share <| mkApp3 (mkConst ``Std.Tactic.BVDecide.EPR.BitVec.InImage [sortInfo.level]) sortInfo.type (toExpr width) elemList
+    let descrs := #[← SegmentDescr.ofConstants sortInfo]
+    bvSortInfo := bvSortInfo.insert sortId (← mkUniverse sortInfo descrs)
+  return bvSortInfo
+
+/--
+Introduce symmetry breaking facts for the constants of each sort. We limit ourselves to this for now
+as we expect the amount of function applications required to be rather small based on existing
+benchmarks.
+-/
+def mkSymBreakFacts (sorts : Std.HashMap SortId SortInfo)
+  (bvSortInfo : Std.HashMap SortId BvSortInfo) (symBreak : Elab.Tactic.BVDecide.EprSymBreak) :
+    Sym.SymM (Array Normalize.Hyp) := do
+  let mut facts := #[]
+  for (sortId, { elements, .. }) in sorts do
+    let sortInfo := bvSortInfo[sortId]!
+    let { width, toBv, elemList, elemListLt, elemListLength, size, .. } := sortInfo
     let bvLit (n : Nat) : Expr := toExpr (BitVec.ofNat width n)
-    let mkFact (type value : Expr) : Normalize.Hyp :=
-      { name := .anonymous, type, value, source := .epr }
-    let mut elemListMemProofs := {}
-    for idx in 0...sortInfo.card do
-      let element := sortInfo.elements[idx]!
-      let idxLt ← mkDecideProof (← mkLt (toExpr idx) sortInfo.cardExpr)
-      let getElemEq ← mkAppM ``eagerReduce #[← mkEqRefl element]
-      let memProof :=
-        mkApp6 (mkConst ``List.mem_of_getElem [sortInfo.level])
-          sortInfo.type
-          elemList
-          (toExpr idx)
-          idxLt
-          element
-          getElemEq
-      elemListMemProofs := elemListMemProofs.insert element memProof
+    let mkFact (type value : Expr) : Normalize.Hyp := { name := .anonymous, type, value, source := .epr }
+    for h : j in 0...elements.size do
+      let element := elements[j]
+      let some (idx, idxProof) := sortInfo.mkIdxProof? element
+        | throwError m!"Failed to find the index of {element}, this is a bug."
       if symBreak matches .off then
-        let type ← Sym.share <| ← mkLt (mkApp toBv element) (bvLit sortInfo.elements.size)
+        let type ← Sym.share <| ← mkLt (mkApp toBv element) (bvLit size)
         let proof :=
-          mkApp6 (mkConst ``Std.Tactic.BVDecide.EPR.BitVec.toBvAux_lt_ofNat_length_of_mem [sortInfo.level])
+          mkApp8 (mkConst ``Std.Tactic.BVDecide.EPR.BitVec.toBvAux_lt_ofNat_length_of_mem [sortInfo.level])
             sortInfo.type
             (toExpr width)
             elemList
+            (toExpr size)
             elemListLt
+            elemListLength
             element
-            memProof
+            (sortInfo.mkMemProof element)
         facts := facts.push <| mkFact type proof
       if symBreak matches .simple | .full then
         let type ← Sym.share <| ← mkLE (mkApp toBv element) (bvLit idx)
         let proof :=
-          mkApp8 (mkConst ``Std.Tactic.BVDecide.EPR.BitVec.toBvAux_le_ofNat_of_getElem_eq [sortInfo.level])
+          mkApp7 (mkConst ``Std.Tactic.BVDecide.EPR.BitVec.toBvAux_le_ofNat_of_getElem?_eq_some [sortInfo.level])
             sortInfo.type
             (toExpr width)
             elemList
             elemListLt
             element
             (toExpr idx)
-            idxLt
-            getElemEq
+            idxProof
         facts := facts.push <| mkFact type proof
+      -- TODO: this may need to be changed with constants spread across multiple segments.
       if symBreak matches .full && idx != 0 then
         let thm :=
-          mkApp8 (mkConst ``Std.Tactic.BVDecide.EPR.BitVec.toBvAux_ne_of_toBvAux_lt [sortInfo.level])
+          mkApp7 (mkConst ``Std.Tactic.BVDecide.EPR.BitVec.toBvAux_ne_of_toBvAux_lt [sortInfo.level])
             sortInfo.type
             (toExpr width)
             elemList
             elemListLt
             element
             (toExpr idx)
-            idxLt
-            getElemEq
+            idxProof
         let premise ← mkLt (mkApp toBv element) (bvLit idx)
-        for k in (idx + 1)...sortInfo.card do
-          let later := sortInfo.elements[k]!
+        for k in (j + 1)...elements.size do
+          let later := elements[k]!
           let conclusion := mkNot (mkApp3 (mkConst ``Eq [1]) (toTypeExpr (BitVec width)) (mkApp toBv later) (bvLit idx))
           let type ← Sym.share <| ← mkArrow premise conclusion
           facts := facts.push <| mkFact type (mkApp thm later)
-    let sortInfo :=
-      { sortInfo with width, toBv, elemList, elemListLt, elemListLength, elemListMemProofs, toSort, inImage }
-    bvSortInfo := bvSortInfo.insert sortId sortInfo
-  return (bvSortInfo, facts)
+  return facts
 
 public def epr2BitVec (problem : EprProblem) (g : MVarId)
     (symBreak : Elab.Tactic.BVDecide.EprSymBreak) : Sym.SymM EprBvProblem := g.withContext do
-  let (sortInfo, additionalFacts) ← translateSorts problem.sortInfo symBreak
+  let sortInfo ← translateSorts problem.sortInfo
+  let symBreakFacts ← mkSymBreakFacts problem.sortInfo sortInfo symBreak
   let predInfo ← translatePreds problem.predInfo sortInfo
   TranslateExprM.run { predInfo, sortInfo, sortMap := problem.sortMap } do
     let groundFacts ← problem.groundFacts.mapM translateGround
@@ -356,7 +459,7 @@ public def epr2BitVec (problem : EprProblem) (g : MVarId)
       sortInfo := sortInfo,
       sortMap := problem.sortMap
       predInfo := predInfo
-      groundFacts := groundFacts ++ additionalFacts
+      groundFacts := groundFacts ++ symBreakFacts
       quantifiedFacts := quantifiedFacts
       introduced := (← get).introduced
     }
